@@ -6,6 +6,7 @@
 
     <application
         android:label="Halation"
+        android:largeHeap="true"
         android:icon="@drawable/ic_launcher"
         android:roundIcon="@drawable/ic_launcher"
         android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">

@@ -1,6 +1,7 @@
 package com.cni.halation
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
@@ -17,6 +18,7 @@ import android.media.ExifInterface
 import android.media.Image
 import android.media.ImageReader
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
@@ -39,7 +41,15 @@ data class Settings(
     val ev: Float = 0f,
     val zoomRatio: Float = 1f,
     val raw: Boolean = true,
-    val sharpen: Int = 1
+    val sharpen: Int = 1,
+    val develop: Boolean = true,
+    val look: Int = 0,
+    val contrast: Int = 0,
+    val saturation: Int = 0,
+    val sharpness: Int = 0,
+    val dro: Int = 1,
+    val nr: Int = 1,
+    val compare: Boolean = false
 )
 
 class CameraEngine(private val ctx: Context, private val listener: Listener) {
@@ -50,6 +60,7 @@ class CameraEngine(private val ctx: Context, private val listener: Listener) {
         fun onReadout(iso: Int, exposureNs: Long, focusDiopters: Float?)
         fun onShutterBusy(busy: Boolean)
         fun onSaved(uri: Uri?, message: String)
+        fun onDeveloping(active: Boolean)
     }
 
     private val mgr = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -90,7 +101,18 @@ class CameraEngine(private val ctx: Context, private val listener: Listener) {
     // Current shot (touched only on the io thread)
     private var shot: Shot? = null
 
-    private class Shot(val name: String, val expectRaw: Boolean, val lens: Lens, val exifOrientation: Int) {
+    private class Shot(
+        val name: String,
+        val expectRaw: Boolean,
+        val lens: Lens,
+        val exifOrientation: Int,
+        val saveDng: Boolean,
+        val develop: Boolean,
+        val compare: Boolean,
+        val params: DevelopParams
+    ) {
+        var phoneJpeg: ByteArray? = null
+        var developed = false
         var result: TotalCaptureResult? = null
         var rawImage: Image? = null
         var jpegUri: Uri? = null
@@ -445,13 +467,16 @@ class CameraEngine(private val ctx: Context, private val listener: Listener) {
             val l = lens ?: return@post
             val st = settings
             val rr = rawReader
-            val wantRaw = st.raw && rawInSession && rr != null
+            val haveRaw = rawInSession && rr != null
+            val develop = st.develop && haveRaw
+            val wantRaw = haveRaw && (st.raw || develop)
             busy = true
             listener.onShutterBusy(true)
 
             val jpegOri = (l.sensorOrientation + deviceRotation) % 360
             val name = "HAL_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.UK).format(Date())
-            val sh = Shot(name, wantRaw, l, exifFor(jpegOri))
+            val params = DevelopParams(st.look, st.contrast, st.saturation, st.sharpness, st.dro, st.nr)
+            val sh = Shot(name, wantRaw, l, exifFor(jpegOri), st.raw && wantRaw, develop, st.compare, params)
             ioHandler.post { shot = sh }
 
             try {
@@ -460,6 +485,12 @@ class CameraEngine(private val ctx: Context, private val listener: Listener) {
                 if (wantRaw) b.addTarget(rr!!.surface)
                 applyControls(b, l, true)
                 b.set(CaptureRequest.JPEG_ORIENTATION, jpegOri)
+                if (develop) {
+                    b.set(
+                        CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
+                        CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
+                    )
+                }
                 s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
                     override fun onCaptureCompleted(ss: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
                         ioHandler.post {
@@ -477,7 +508,7 @@ class CameraEngine(private val ctx: Context, private val listener: Listener) {
                 val expMs = if (isManualExposure(st)) resolveManual(st, l).second / 1_000_000L else 0L
                 ioHandler.postDelayed({
                     if (!sh.finished) finishShot(sh, sh.jpegUri, "Capture timed out")
-                }, expMs + 10_000L)
+                }, expMs + 30_000L)
             } catch (e: Exception) {
                 ioHandler.post { finishShot(sh, null, "Capture error: ${e.message}") }
             }
@@ -502,10 +533,17 @@ class CameraEngine(private val ctx: Context, private val listener: Listener) {
             val buf = img.planes[0].buffer
             val bytes = ByteArray(buf.remaining())
             buf.get(bytes)
-            try {
-                sh.jpegUri = Saver.save(ctx, sh.name + ".jpg", "image/jpeg") { it.write(bytes) }
-            } catch (e: Exception) {
-                sh.error = "JPEG not saved: ${e.message}"
+            if (sh.develop && !sh.compare) {
+                // Kept as a fallback in case our own development fails
+                sh.phoneJpeg = bytes
+            } else {
+                val suffix = if (sh.develop) "_phone" else ""
+                try {
+                    val uri = Saver.save(ctx, sh.name + suffix + ".jpg", "image/jpeg") { it.write(bytes) }
+                    if (!sh.develop || sh.jpegUri == null) sh.jpegUri = uri
+                } catch (e: Exception) {
+                    sh.error = "JPEG not saved: ${e.message}"
+                }
             }
             sh.jpegDone = true
             maybeFinish(sh)
@@ -534,6 +572,24 @@ class CameraEngine(private val ctx: Context, private val listener: Listener) {
         val result = sh.result ?: return
         if (sh.rawDone) return
         try {
+            if (sh.saveDng) saveDng(sh, img, result)
+            if (sh.develop) {
+                val raw = Developer.copyRaw(img)
+                img.close()
+                sh.rawImage = null
+                developShot(sh, raw, result)
+            }
+        } catch (e: Exception) {
+            if (sh.error == null) sh.error = "RAW error: ${e.message}"
+        } finally {
+            sh.rawImage?.close()
+            sh.rawImage = null
+            sh.rawDone = true
+        }
+    }
+
+    private fun saveDng(sh: Shot, img: Image, result: TotalCaptureResult) {
+        try {
             // Try Android's own DNG writer first (it adds lens shading and noise data).
             // Nubia's hidden lenses lack the calibration data it needs, so fall back to ours.
             var bytes: ByteArray? = null
@@ -553,16 +609,76 @@ class CameraEngine(private val ctx: Context, private val listener: Listener) {
             }
         } catch (e: Exception) {
             sh.error = "RAW not saved: ${e.message}"
+        }
+    }
+
+    private fun developShot(sh: Shot, raw: Developer.Raw, result: TotalCaptureResult) {
+        listener.onDeveloping(true)
+        try {
+            val bmp = Developer.develop(raw, sh.lens.chars, result, sh.params)
+            try {
+                val uri = Saver.save(ctx, sh.name + ".jpg", "image/jpeg", { u -> writeExif(u, sh, result) }) {
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 95, it)
+                }
+                sh.jpegUri = uri
+                sh.developed = true
+            } finally {
+                bmp.recycle()
+            }
+        } catch (e: Throwable) {
+            sh.error = "Develop failed (${e.javaClass.simpleName}: ${e.message}), saved phone JPEG"
         } finally {
-            img.close()
-            sh.rawImage = null
-            sh.rawDone = true
+            listener.onDeveloping(false)
+        }
+    }
+
+    private fun writeExif(uri: Uri, sh: Shot, result: TotalCaptureResult) {
+        try {
+            ctx.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val ex = ExifInterface(pfd.fileDescriptor)
+                ex.setAttribute(ExifInterface.TAG_ORIENTATION, sh.exifOrientation.toString())
+                ex.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
+                ex.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+                ex.setAttribute(ExifInterface.TAG_SOFTWARE, "Halation")
+                ex.setAttribute(
+                    ExifInterface.TAG_DATETIME_ORIGINAL,
+                    SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.UK).format(Date())
+                )
+                result.get(CaptureResult.SENSOR_SENSITIVITY)?.let {
+                    ex.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, it.toString())
+                }
+                result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let {
+                    ex.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, String.format(Locale.US, "%.6f", it / 1e9))
+                }
+                result.get(CaptureResult.LENS_APERTURE)?.let {
+                    ex.setAttribute(ExifInterface.TAG_F_NUMBER, String.format(Locale.US, "%.2f", it))
+                }
+                result.get(CaptureResult.LENS_FOCAL_LENGTH)?.let {
+                    ex.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "${(it * 100).roundToInt()}/100")
+                }
+                ex.saveAttributes()
+            }
+        } catch (_: Exception) {
         }
     }
 
     private fun maybeFinish(sh: Shot) {
         if (sh.finished || !sh.jpegDone || !sh.rawDone || sh.result == null) return
-        val msg = sh.error ?: if (sh.expectRaw) "Saved JPEG + RAW" else "Saved"
+        val phone = sh.phoneJpeg
+        if (sh.develop && !sh.developed && phone != null) {
+            try {
+                sh.jpegUri = Saver.save(ctx, sh.name + ".jpg", "image/jpeg") { it.write(phone) }
+            } catch (e: Exception) {
+                sh.error = "JPEG not saved: ${e.message}"
+            }
+        }
+        sh.phoneJpeg = null
+        val msg = sh.error ?: when {
+            sh.developed && sh.saveDng -> "Developed + RAW"
+            sh.developed -> "Developed"
+            sh.saveDng -> "Saved JPEG + RAW"
+            else -> "Saved"
+        }
         finishShot(sh, sh.jpegUri, msg)
     }
 

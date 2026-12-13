@@ -10,7 +10,13 @@ import java.io.OutputStream
 
 /** Saves photos into DCIM/Halation so they show up in the gallery. */
 object Saver {
-    fun save(ctx: Context, name: String, mime: String, writer: (OutputStream) -> Unit): Uri? {
+    fun save(
+        ctx: Context,
+        name: String,
+        mime: String,
+        after: ((Uri) -> Unit)? = null,
+        writer: (OutputStream) -> Unit
+    ): Uri? {
         val resolver = ctx.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -23,6 +29,7 @@ object Saver {
         try {
             val out = resolver.openOutputStream(uri) ?: throw IOException("could not open file")
             out.use { writer(it) }
+            after?.invoke(uri)
             values.clear()
             values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
