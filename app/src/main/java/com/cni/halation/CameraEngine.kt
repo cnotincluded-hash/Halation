@@ -645,7 +645,7 @@ class CameraEngine(private val ctx: Context, private val listener: Listener) {
                     SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.UK).format(Date())
                 )
                 result.get(CaptureResult.SENSOR_SENSITIVITY)?.let {
-                    ex.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, it.toString())
+                    ex.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, it.toString())
                 }
                 result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let {
                     ex.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, String.format(Locale.US, "%.6f", it / 1e9))

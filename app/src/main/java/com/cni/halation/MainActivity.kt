@@ -75,7 +75,7 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         private val SHARPEN_NAMES = arrayOf("Off", "Natural", "Strong")
     }
 
-    private enum class Param { ISO, SHUTTER, FOCUS, WB, EV }
+    private enum class Param { ISO, SHUTTER, FOCUS, WB, EV, CONTRAST, SATURATION, SHARPNESS }
 
     private lateinit var engine: CameraEngine
     private lateinit var analyzer: Analyzer
@@ -137,7 +137,15 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         engine.settings = Settings(
             pro = prefs.getBoolean("pro", false),
             raw = prefs.getBoolean("raw", true),
-            sharpen = prefs.getInt("sharpen", 1)
+            sharpen = prefs.getInt("sharpen", 1),
+            develop = prefs.getBoolean("develop", true),
+            look = prefs.getInt("look", 0).coerceIn(0, Looks.ALL.size - 1),
+            contrast = prefs.getInt("contrast", 0),
+            saturation = prefs.getInt("saturation", 0),
+            sharpness = prefs.getInt("sharpness", 0),
+            dro = prefs.getInt("dro", 1),
+            nr = prefs.getInt("nr", 1),
+            compare = prefs.getBoolean("compare", false)
         )
         analyzer = Analyzer { a ->
             engine.meter(a.meanLuma)
@@ -314,6 +322,35 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
             }
             top.addView(c, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, r = dp(8)))
         }
+        fun addCycle(label: (Int) -> String, initial: Int, count: Int, apply: (Int) -> Unit) {
+            var state = initial
+            val c = chip(label(state)) { v ->
+                state = (state + 1) % count
+                v.text = label(state)
+                apply(state)
+            }
+            top.addView(c, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, r = dp(8)))
+        }
+        addCycle({ if (it == 1) "Develop: Halation" else "Develop: Phone" }, if (engine.settings.develop) 1 else 0, 2) {
+            val on = it == 1
+            engine.settings = engine.settings.copy(develop = on)
+            prefs.edit().putBoolean("develop", on).apply()
+            if (!on && selected in listOf(Param.CONTRAST, Param.SATURATION, Param.SHARPNESS)) selected = null
+            updateModeUi()
+        }
+        addCycle({ "Look: " + Looks.ALL[it].name }, engine.settings.look, Looks.ALL.size) {
+            engine.settings = engine.settings.copy(look = it); prefs.edit().putInt("look", it).apply()
+        }
+        addCycle({ "DRO: " + Looks.DRO_NAMES[it] }, engine.settings.dro, Looks.DRO_NAMES.size) {
+            engine.settings = engine.settings.copy(dro = it); prefs.edit().putInt("dro", it).apply()
+        }
+        addCycle({ "NR: " + Looks.NR_NAMES[it] }, engine.settings.nr, Looks.NR_NAMES.size) {
+            engine.settings = engine.settings.copy(nr = it); prefs.edit().putInt("nr", it).apply()
+        }
+        addToggle("Compare", engine.settings.compare) {
+            engine.settings = engine.settings.copy(compare = it); prefs.edit().putBoolean("compare", it).apply()
+            if (it) showMessage("Also saves the phone's JPEG (_phone)")
+        }
         addToggle("RAW", engine.settings.raw) {
             engine.settings = engine.settings.copy(raw = it); prefs.edit().putBoolean("raw", it).apply()
         }
@@ -332,10 +369,10 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         addToggle("Zebras", zebras) {
             zebras = it; analyzer.zebras = it; clearOverlayIfIdle(); prefs.edit().putBoolean("zebras", it).apply()
         }
-        val sharpenChip = chip("Sharpen: " + SHARPEN_NAMES[engine.settings.sharpen]) { v ->
+        val sharpenChip = chip("Phone sharpen: " + SHARPEN_NAMES[engine.settings.sharpen]) { v ->
             val next = (engine.settings.sharpen + 1) % 3
             engine.settings = engine.settings.copy(sharpen = next)
-            v.text = "Sharpen: " + SHARPEN_NAMES[next]
+            v.text = "Phone sharpen: " + SHARPEN_NAMES[next]
             prefs.edit().putInt("sharpen", next).apply()
             engine.refresh()
         }
@@ -386,8 +423,16 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
 
         paramRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+            setPadding(dp(8), 0, dp(8), 0)
         }
-        bottom.addView(paramRow, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, b = dp(10)))
+        val paramScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+            addView(paramRow, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL
+            ))
+        }
+        bottom.addView(paramScroll, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, b = dp(10)))
 
         lensRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
@@ -541,7 +586,10 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
         setChip(modeAuto, !pro)
         setChip(modePro, pro)
         paramRow.removeAllViews()
-        val params = if (pro) Param.values().toList() else listOf(Param.EV)
+        val params = mutableListOf<Param>()
+        if (pro) params.addAll(listOf(Param.ISO, Param.SHUTTER, Param.FOCUS, Param.WB))
+        params.add(Param.EV)
+        if (engine.settings.develop) params.addAll(listOf(Param.CONTRAST, Param.SATURATION, Param.SHARPNESS))
         for (p in params) {
             val c = chip(paramLabel(p), p == selected) { selectParam(p) }
             c.tag = p
@@ -569,8 +617,13 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
             Param.FOCUS -> "F " + (s.focusDiopters?.let { focusText(it) } ?: "AF")
             Param.WB -> "WB " + (WB_MODES.firstOrNull { it.second == s.wbMode }?.first ?: "Auto")
             Param.EV -> "EV " + evText(s.ev)
+            Param.CONTRAST -> "Contrast " + signed(s.contrast)
+            Param.SATURATION -> "Saturation " + signed(s.saturation)
+            Param.SHARPNESS -> "Sharpness " + signed(s.sharpness)
         }
     }
+
+    private fun signed(v: Int): String = if (v > 0) "+$v" else if (v < 0) "\u2212" + (-v) else "0"
 
     private fun selectParam(p: Param) {
         selected = if (selected == p) null else p
@@ -606,7 +659,7 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
     private fun updateAdjustUi() {
         val p = selected ?: return
         val s = engine.settings
-        adjustAuto.text = if (p == Param.EV) "0" else "AUTO"
+        adjustAuto.text = if (p == Param.EV || p.ordinal >= Param.CONTRAST.ordinal) "0" else "AUTO"
         when (p) {
             Param.ISO -> {
                 val list = isoList()
@@ -641,6 +694,16 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
                 adjustSeek.progress = (s.ev * 3f).roundToInt() + 9
                 adjustValue.text = "EV " + evText(s.ev)
             }
+            Param.CONTRAST, Param.SATURATION, Param.SHARPNESS -> {
+                val v = when (p) {
+                    Param.CONTRAST -> s.contrast
+                    Param.SATURATION -> s.saturation
+                    else -> s.sharpness
+                }
+                adjustSeek.max = 6
+                adjustSeek.progress = v + 3
+                adjustValue.text = signed(v)
+            }
         }
     }
 
@@ -658,7 +721,11 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
             }
             Param.WB -> s.copy(wbMode = wbList().getOrNull(progress)?.second ?: s.wbMode)
             Param.EV -> s.copy(ev = (progress - 9) / 3f)
+            Param.CONTRAST -> s.copy(contrast = progress - 3)
+            Param.SATURATION -> s.copy(saturation = progress - 3)
+            Param.SHARPNESS -> s.copy(sharpness = progress - 3)
         }
+        saveLookAdjustments()
         if (wasAutoExposure && (p == Param.ISO || p == Param.SHUTTER)) engine.resetMeter()
         engine.refresh()
         refreshParamChips()
@@ -675,11 +742,24 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
             Param.FOCUS -> s.copy(focusDiopters = null)
             Param.WB -> s.copy(wbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO)
             Param.EV -> s.copy(ev = 0f)
+            Param.CONTRAST -> s.copy(contrast = 0)
+            Param.SATURATION -> s.copy(saturation = 0)
+            Param.SHARPNESS -> s.copy(sharpness = 0)
         }
+        saveLookAdjustments()
         engine.refresh()
         refreshParamChips()
         updateAdjustUi()
         updateReadout()
+    }
+
+    private fun saveLookAdjustments() {
+        val s = engine.settings
+        prefs.edit()
+            .putInt("contrast", s.contrast)
+            .putInt("saturation", s.saturation)
+            .putInt("sharpness", s.sharpness)
+            .apply()
     }
 
     // ================================================================ text helpers
@@ -781,6 +861,16 @@ class MainActivity : Activity(), CameraEngine.Listener, SensorEventListener {
             liveExp = exposureNs
             liveFocus = focusDiopters
             updateReadout()
+        }
+    }
+
+    override fun onDeveloping(active: Boolean) {
+        runOnUiThread {
+            if (active) {
+                message.text = "Developing\u2026"
+                message.animate().cancel()
+                message.alpha = 1f
+            }
         }
     }
 
