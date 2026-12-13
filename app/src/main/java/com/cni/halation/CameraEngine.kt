@@ -534,10 +534,23 @@ class CameraEngine(private val ctx: Context, private val listener: Listener) {
         val result = sh.result ?: return
         if (sh.rawDone) return
         try {
-            val dng = DngCreator(sh.lens.chars, result)
-            dng.setOrientation(sh.exifOrientation)
-            Saver.save(ctx, sh.name + ".dng", "image/x-adobe-dng") { dng.writeImage(it, img) }
-            dng.close()
+            // Try Android's own DNG writer first (it adds lens shading and noise data).
+            // Nubia's hidden lenses lack the calibration data it needs, so fall back to ours.
+            var bytes: ByteArray? = null
+            try {
+                val dng = DngCreator(sh.lens.chars, result)
+                dng.setOrientation(sh.exifOrientation)
+                val buf = java.io.ByteArrayOutputStream(img.width * img.height * 2 + 65536)
+                dng.writeImage(buf, img)
+                dng.close()
+                bytes = buf.toByteArray()
+            } catch (_: Exception) {
+            }
+            val ready = bytes
+            Saver.save(ctx, sh.name + ".dng", "image/x-adobe-dng") { out ->
+                if (ready != null) out.write(ready)
+                else DngWriter.write(out, img, sh.lens.chars, result, sh.exifOrientation, "${sh.lens.equivMm}mm")
+            }
         } catch (e: Exception) {
             sh.error = "RAW not saved: ${e.message}"
         } finally {
